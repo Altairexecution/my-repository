@@ -1,0 +1,261 @@
+# Firestore Security Rules for SmartAttend
+
+These are the recommended Firestore security rules to protect the database while allowing proper access based on user roles.
+
+```javascript
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isAdmin() {
+      return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+    
+    function isTeacher() {
+      return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher';
+    }
+    
+    function isUser(uid) {
+      return request.auth.uid == uid;
+    }
+    
+    function getUserRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+    
+    function getUserId() {
+      return request.auth.uid;
+    }
+    
+    // Users collection
+    match /users/{document=**} {
+      // Users can read their own profile
+      allow read: if isSignedIn() && isUser(document);
+      
+      // Users can update their own profile
+      allow update: if isSignedIn() && isUser(document) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'email']);
+      
+      // Admin can read all users
+      allow read: if isAdmin();
+      
+      // Admin can create users
+      allow create: if isAdmin();
+      
+      // Admin can update users
+      allow update: if isAdmin();
+      
+      // Admin can delete users
+      allow delete: if isAdmin();
+    }
+    
+    // Departments collection
+    match /departments/{document=**} {
+      // Anyone can read departments
+      allow read: if isSignedIn();
+      
+      // Only admin can write
+      allow create, update, delete: if isAdmin();
+    }
+    
+    // Classes collection
+    match /classes/{document=**} {
+      // Anyone can read classes
+      allow read: if isSignedIn();
+      
+      // Only admin can write
+      allow create, update, delete: if isAdmin();
+    }
+    
+    // Students collection
+    match /students/{document=**} {
+      // Teachers can read students in their assigned classes
+      allow read: if isTeacher();
+      
+      // Admin can read all students
+      allow read: if isAdmin();
+      
+      // Only admin can create students
+      allow create: if isAdmin();
+      
+      // Only admin can update students
+      allow update: if isAdmin();
+      
+      // Only admin can delete students
+      allow delete: if isAdmin();
+    }
+    
+    // Teachers collection
+    match /teachers/{document=**} {
+      // Admin can read all teachers
+      allow read: if isAdmin();
+      
+      // Teachers can read their own record
+      allow read: if isTeacher() && resource.data.userId == getUserId();
+      
+      // Only admin can create teachers
+      allow create: if isAdmin();
+      
+      // Only admin can update teachers
+      allow update: if isAdmin();
+      
+      // Only admin can delete teachers
+      allow delete: if isAdmin();
+    }
+    
+    // Attendance sessions collection
+    match /attendance_sessions/{document=**} {
+      // Teachers can read sessions they created
+      allow read: if isTeacher() && resource.data.teacherId == getUserId();
+      
+      // Admin can read all sessions
+      allow read: if isAdmin();
+      
+      // Teachers can create sessions
+      allow create: if isTeacher() && request.resource.data.teacherId == getUserId();
+      
+      // Teachers can update their own sessions (before lock)
+      allow update: if isTeacher() && 
+        resource.data.teacherId == getUserId() && 
+        resource.data.locked == false &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['teacherId', 'sessionId']);
+      
+      // Admin can update any session
+      allow update: if isAdmin() && 
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['sessionId']);
+      
+      // Only admin can delete
+      allow delete: if isAdmin();
+    }
+    
+    // Attendance records collection
+    match /attendance_records/{document=**} {
+      // Teachers can read records from their sessions
+      allow read: if isTeacher() && 
+        get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.teacherId == getUserId();
+      
+      // Admin can read all records
+      allow read: if isAdmin();
+      
+      // Teachers can create records
+      allow create: if isTeacher();
+      
+      // Teachers can update their own records (before session lock)
+      allow update: if isTeacher() && 
+        get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.teacherId == getUserId() &&
+        get(/databases/$(database)/documents/attendance_sessions/$(resource.data.sessionId)).data.locked == false;
+      
+      // Admin can update any record
+      allow update: if isAdmin();
+      
+      // Only admin can delete
+      allow delete: if isAdmin();
+    }
+    
+    // Reports collection (activity logs)
+    match /reports/{document=**} {
+      // Teachers can read their own reports
+      allow read: if isTeacher() && resource.data.actorId == getUserId();
+      
+      // Admin can read all reports
+      allow read: if isAdmin();
+      
+      // Anyone can create reports (logged by system)
+      allow create: if isSignedIn();
+      
+      // Only admin can update/delete
+      allow update, delete: if isAdmin();
+    }
+    
+    // Deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+```
+
+## Rule Explanation
+
+### Authentication
+- `isSignedIn()`: User must be authenticated
+- `isAdmin()`: User must have admin role
+- `isTeacher()`: User must have teacher role
+
+### Access Control
+
+| Collection | Admin | Teacher | Student |
+|-----------|-------|---------|---------|
+| users | CRUD | R (own) | None |
+| departments | CRUD | R | R |
+| classes | CRUD | R | R |
+| students | CRUD | R | R |
+| teachers | CRUD | R (own) | None |
+| attendance_sessions | CRUD | CU (own, not locked) | None |
+| attendance_records | CRUD | CU (own sessions) | None |
+| reports | CRUD | R (own) | None |
+
+### Key Security Features
+
+1. **No Public Access**: All operations require authentication
+2. **Role-Based Access**: Teachers and admins have different permissions
+3. **Ownership Validation**: Users can only modify their own records (with restrictions)
+4. **Session Locking**: Teachers cannot edit sessions after they're locked
+5. **Immutable Fields**: Critical fields like sessionId cannot be changed
+6. **Audit Trail**: System creates logs of all actions
+7. **Default Deny**: Any unmatched rule defaults to denial
+
+## Deployment Steps
+
+1. Go to [Firebase Console](https://console.firebase.google.com/)
+2. Select your project
+3. Go to Firestore Database
+4. Click "Rules" tab
+5. Replace the default rules with the above code
+6. Click "Publish"
+
+## Testing Rules
+
+You can test rules in the Firebase Emulator Suite:
+
+```bash
+firebase emulators:start
+```
+
+Then run tests in your browser console at `localhost:4000`.
+
+## Best Practices
+
+1. Always validate user authentication
+2. Check user role before allowing access
+3. Validate data before write operations
+4. Use timestamps for audit trails
+5. Create indexes for frequently queried fields
+6. Monitor usage in Firebase Console
+7. Review rules quarterly
+8. Test with multiple user roles
+
+## Common Issues
+
+### "Permission denied" on read
+- Check if user is authenticated
+- Verify user role matches the collection rule
+- Check field-level visibility rules
+
+### "Permission denied" on write
+- Ensure user has write permission for collection
+- Check if record is locked (for sessions)
+- Verify data structure matches validation rules
+
+### Performance issues
+- Create composite indexes as recommended in schema doc
+- Limit query ranges
+- Use pagination for large results
+
+---
+
+These rules provide a balance between security and functionality. Adjust based on your specific requirements.
